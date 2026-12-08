@@ -74,12 +74,7 @@ if ($calls.Count -gt 0 -and $PSCmdlet.ShouldProcess($targetPath, "Export $($call
             $endFormat = if ($localEnd.Date -eq $localStart.Date) { 'HH:mm' } else { 'dd-MM-yyyy HH:mm' }
             $endTime = 'estimated ' + $localEnd.ToString($endFormat, $culture)
         }
-        $label = switch ($call.Type) {
-            0 { 'Outgoing to' }
-            2 { 'Unanswered caller' }
-            3 { 'Answered elsewhere' }
-            default { 'Caller' }
-        }
+        $label = if ($call.Type -eq 0) { 'Outgoing to' } else { 'Caller' }
         $fallbackName = if ($call.Type -eq 0) { 'Unknown recipient' } else { 'Unknown caller' }
         $name = Clean-MarkdownText $call.Name $fallbackName
         $phone = Clean-MarkdownText $call.Number 'Unknown number'

@@ -133,12 +133,12 @@ matching entry.
 
 ## Export one month of call history
 
-1. Download and extract [MicroSIP Monthly Export for Windows](https://github.com/AnastasisDimou/microsip-obsidian-call-logger/releases/download/month-export-v1.0.0/MicroSIP-Monthly-Export.zip).
+1. Download and extract [MicroSIP Monthly Export for Windows](https://github.com/AnastasisDimou/microsip-obsidian-call-logger/releases/download/month-export-v1.1.0/MicroSIP-Monthly-Export.zip).
 2. Double-click `Run-MicroSIPMonthExport.cmd` in the extracted folder.
 3. Enter a month number and press Enter. For example, `11` selects November
    of the current year.
-4. Open the `File` shown in the summary. It contains every retained call for
-   the month in chronological order, with a date on each numbered entry.
+4. Open the `File` shown in the summary. It contains the month's exported
+   calls in chronological order, with a date on each numbered entry.
 
 The exporter reads `%APPDATA%\MicroSIP\call_log.db` by default. It writes one
 `yyyy-MM.md` file beside the launcher. If the logger already has a configured
@@ -163,9 +163,10 @@ For portable MicroSIP, put a `config.json` with the full `callLogFile` path
 beside the script or pass its path via `-ConfigPath`. Use `-OutputFolder` to
 choose another export location.
 
-The export includes every call still in MicroSIP's history for that local
-calendar month, including incoming, outgoing, missed, and declined calls.
-The file uses the same numbered call sections as the live logger.
+The export includes incoming calls answered on this MicroSIP installation and
+outgoing attempts retained in MicroSIP's history for the selected local calendar
+month. It skips missed calls, declined incoming calls, and calls answered
+elsewhere. The file uses the same numbered call sections as the live logger.
 
 The history stores one timestamp and connected duration. The exporter labels
 the end time as `estimated` when it can add a positive duration to the stored

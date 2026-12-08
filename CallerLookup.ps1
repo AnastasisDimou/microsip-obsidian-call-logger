@@ -75,9 +75,10 @@ public static class MicroSipSqliteReader
 
     public static MicroSipCallLogEntry[] ReadMonth(string path, long start, long end)
     {
+        // MicroSIP records outgoing calls as 0 and incoming calls answered locally as 1.
         string sql = string.Format(CultureInfo.InvariantCulture,
             "SELECT number, name, time, type, duration, info FROM call_log " +
-            "WHERE time >= {0} AND time < {1} ORDER BY time, id", start, end);
+            "WHERE time >= {0} AND time < {1} AND type IN (0, 1) ORDER BY time, id", start, end);
         return Read(path, sql);
     }
 

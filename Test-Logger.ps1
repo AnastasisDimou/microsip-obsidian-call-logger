@@ -235,7 +235,8 @@ INSERT INTO call_log (callId, number, name, type, time, duration, info) VALUES
     ('first', '101', 'First caller', 1, $first, 125, 'Call Ended'),
     ('outgoing', '102', '$greekName', 0, $($first + 60), 0, 'Busy'),
     ('cross-midnight', '107', 'Late call', 0, $($last - 10), 15, 'Call Ended'),
-    ('missed', '103', 'Missed call', 2, $($last - 1), 0, 'Declined'),
+    ('missed', '103', 'Missed call', 2, $($last - 1), 0, 'Missed Call'),
+    ('declined', '108', 'Declined caller', 2, $($last - 1), 0, 'Declined'),
     ('elsewhere', '104', 'Elsewhere', 3, $($last - 1), 0, 'Answered Elsewhere'),
     ('after', '105', 'After month', 0, $last, 0, 'Call Ended');
 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
@@ -245,21 +246,21 @@ INSERT INTO call_log (callId, number, name, type, time, duration, info)
     $exportScript = Join-Path $PSScriptRoot 'Import-MicroSIPMonth.ps1'
     $exportOptions = @{ Month = 11; Year = 2024; ConfigPath = (Join-Path $sandbox 'config.json') }
     $preview = & $exportScript @exportOptions -WhatIf
-    if ($preview.Calls -ne 105 -or $preview.Days -ne 2 -or (Test-Path -LiteralPath $preview.File)) {
-        throw 'Month preview did not count the complete local month without writing.'
+    if ($preview.Calls -ne 103 -or $preview.Days -ne 2 -or (Test-Path -LiteralPath $preview.File)) {
+        throw 'Month preview did not count the answered and outgoing calls without writing.'
     }
     $export = & $exportScript @exportOptions
     $files = @(Get-ChildItem -LiteralPath (Split-Path -Parent $export.File))
     $report = [IO.File]::ReadAllText($export.File)
     if (-not $export.Exported -or $files.Count -ne 1 -or $files[0].Name -ne '2024-11.md' -or
-        [regex]::Matches($report, '(?m)^# Call \d+\r?$').Count -ne 105 -or
-        $report -notmatch '(?m)^# Call 105\r?$' -or
+        [regex]::Matches($report, '(?m)^# Call \d+\r?$').Count -ne 103 -or
+        $report -notmatch '(?m)^# Call 103\r?$' -or
         -not $report.Contains("**01-11-2024 00:00 $arrow estimated 00:02 - 2 min 5 sec**") -or
         -not $report.Contains("**Outgoing to:** ``$greekName``") -or
-        -not $report.Contains('**Unanswered caller:**') -or -not $report.Contains('**Answered elsewhere:**') -or
+        $report.Contains('`Missed call`') -or $report.Contains('`Declined caller`') -or $report.Contains('`Elsewhere`') -or
         -not $report.Contains("**30-11-2024 23:59 $arrow estimated 01-12-2024 00:00 - 15 sec**") -or
-        -not $report.Contains("**30-11-2024 23:59 $arrow unknown - 0 sec**")) {
-        throw 'The monthly export did not preserve all calls in one dated Markdown file.'
+        -not $report.Contains("**01-11-2024 00:01 $arrow unknown - 0 sec**")) {
+        throw 'The monthly export did not keep only answered incoming calls and outgoing calls.'
     }
     try {
         & $exportScript @exportOptions | Out-Null
