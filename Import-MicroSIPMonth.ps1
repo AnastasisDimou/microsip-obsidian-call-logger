@@ -22,15 +22,19 @@ if (-not $PSBoundParameters.ContainsKey('Month')) {
 if (-not $ConfigPath) {
     $ConfigPath = Join-Path $PSScriptRoot 'config.json'
     if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
-        $ConfigPath = Join-Path $env:USERPROFILE 'Scripts\MicroSIP\config.json'
+        $installedConfig = Join-Path $env:USERPROFILE 'Scripts\MicroSIP\config.json'
+        $ConfigPath = if (Test-Path -LiteralPath $installedConfig -PathType Leaf) { $installedConfig }
     }
 }
-$config = Get-Content -Raw -LiteralPath $ConfigPath | ConvertFrom-Json
+$config = if ($ConfigPath) { Get-Content -Raw -LiteralPath $ConfigPath | ConvertFrom-Json }
 if (-not $OutputFolder) {
-    if (-not [IO.Path]::IsPathRooted([string]$config.callsFolder)) {
-        throw 'Set callsFolder to an absolute path in config.json, or pass -OutputFolder.'
+    $OutputFolder = $PSScriptRoot
+    if ($config.callsFolder) {
+        if (-not [IO.Path]::IsPathRooted([string]$config.callsFolder)) {
+            throw 'Set callsFolder to an absolute path in config.json, or pass -OutputFolder.'
+        }
+        $OutputFolder = Join-Path $config.callsFolder 'Imported'
     }
-    $OutputFolder = Join-Path $config.callsFolder 'Imported'
 }
 $outputRoot = [IO.Path]::GetFullPath($OutputFolder)
 $historyPath = Get-MicroSipCallLogPath $config
@@ -41,64 +45,62 @@ $start = [datetime]::new($Year, $Month, 1, 0, 0, 0, [DateTimeKind]::Local)
 $firstSecond = ([datetimeoffset]$start).ToUnixTimeSeconds()
 $nextMonthSecond = ([datetimeoffset]$start.AddMonths(1)).ToUnixTimeSeconds()
 $monthName = $start.ToString('yyyy-MM', $culture)
-$targetPath = Join-Path $outputRoot $monthName
+$targetPath = Join-Path $outputRoot ($monthName + '.md')
 $calls = [MicroSipSqliteReader]::ReadMonth([IO.Path]::GetFullPath($historyPath), $firstSecond, $nextMonthSecond)
-$days = @($calls | Group-Object { [datetimeoffset]::FromUnixTimeSeconds($_.Time).ToLocalTime().ToString('dd-MM-yyyy', $culture) })
+$days = @($calls | ForEach-Object { [datetimeoffset]::FromUnixTimeSeconds($_.Time).LocalDateTime.Date } | Sort-Object -Unique)
 $summary = [pscustomobject]@{
     Month     = $monthName
     Calls     = $calls.Count
     Days      = $days.Count
-    Folder    = $targetPath
+    File      = $targetPath
     Exported  = $false
 }
 
-if ($calls.Count -gt 0 -and $PSCmdlet.ShouldProcess($targetPath, "Export $($calls.Count) calls to daily Markdown notes")) {
+if ($calls.Count -gt 0 -and $PSCmdlet.ShouldProcess($targetPath, "Export $($calls.Count) calls to one Markdown file")) {
     if (Test-Path -LiteralPath $targetPath) {
         throw "The month is already present at '$targetPath'. Choose another -OutputFolder for a fresh export."
     }
-    $encoding = [Text.UTF8Encoding]::new($false)
-    $stagingPath = Join-Path $outputRoot ('.microsip-export-' + [guid]::NewGuid().ToString('N'))
-    $staging = [IO.Directory]::CreateDirectory($stagingPath)
-    try {
-        foreach ($day in $days) {
-            $number = 0
-            $entries = foreach ($call in $day.Group) {
-                $number++
-                $started = [datetimeoffset]::FromUnixTimeSeconds($call.Time)
-                $startTime = $started.ToLocalTime().ToString('HH:mm', $culture)
-                $seconds = [Math]::Max(0L, $call.Duration)
-                $duration = Format-CallDuration $seconds
-                $endTime = if ($seconds -gt 0) {
-                    'estimated ' + $started.AddSeconds($seconds).ToLocalTime().ToString('HH:mm', $culture)
-                } else { 'unknown' }
-                $label = switch ($call.Type) {
-                    0 { 'Outgoing to' }
-                    2 { 'Unanswered caller' }
-                    3 { 'Answered elsewhere' }
-                    default { 'Caller' }
-                }
-                $fallbackName = if ($call.Type -eq 0) { 'Unknown recipient' } else { 'Unknown caller' }
-                $name = Clean-MarkdownText $call.Name $fallbackName
-                $phone = Clean-MarkdownText $call.Number 'Unknown number'
-                $status = Clean-MarkdownText $call.Info ''
-                $lines = @(
-                    "# Call $number"
-                    Format-CallTimingLine $startTime $endTime $duration
-                    Format-CallPartyLine $label $name $phone
-                    if ($status -and $status -ne 'Call Ended') { " **Status:** ``$status``" }
-                    '---'
-                )
-                ($lines -join "`r`n`r`n") + "`r`n`r`n"
-            }
-            [IO.File]::WriteAllText((Join-Path $stagingPath ($day.Name + '.md')), ($entries -join ''), $encoding)
+    $number = 0
+    $entries = foreach ($call in $calls) {
+        $number++
+        $started = [datetimeoffset]::FromUnixTimeSeconds($call.Time)
+        $localStart = $started.LocalDateTime
+        $startTime = $localStart.ToString('dd-MM-yyyy HH:mm', $culture)
+        $seconds = [Math]::Max(0L, $call.Duration)
+        $duration = Format-CallDuration $seconds
+        $endTime = 'unknown'
+        if ($seconds -gt 0) {
+            $localEnd = $started.AddSeconds($seconds).LocalDateTime
+            $endFormat = if ($localEnd.Date -eq $localStart.Date) { 'HH:mm' } else { 'dd-MM-yyyy HH:mm' }
+            $endTime = 'estimated ' + $localEnd.ToString($endFormat, $culture)
         }
-        [IO.Directory]::Move($stagingPath, $targetPath)
+        $label = switch ($call.Type) {
+            0 { 'Outgoing to' }
+            2 { 'Unanswered caller' }
+            3 { 'Answered elsewhere' }
+            default { 'Caller' }
+        }
+        $fallbackName = if ($call.Type -eq 0) { 'Unknown recipient' } else { 'Unknown caller' }
+        $name = Clean-MarkdownText $call.Name $fallbackName
+        $phone = Clean-MarkdownText $call.Number 'Unknown number'
+        $status = Clean-MarkdownText $call.Info ''
+        $lines = @(
+            "# Call $number"
+            Format-CallTimingLine $startTime $endTime $duration
+            Format-CallPartyLine $label $name $phone
+            if ($status -and $status -ne 'Call Ended') { " **Status:** ``$status``" }
+            '---'
+        )
+        ($lines -join "`r`n`r`n") + "`r`n`r`n"
+    }
+    [IO.Directory]::CreateDirectory($outputRoot) | Out-Null
+    $stagingPath = Join-Path $outputRoot ('.microsip-export-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::WriteAllText($stagingPath, ($entries -join ''), [Text.UTF8Encoding]::new($false))
+        [IO.File]::Move($stagingPath, $targetPath)
         $summary.Exported = $true
     } finally {
-        if ($staging.Exists -and $staging.FullName -eq $stagingPath -and
-            $staging.Parent.FullName.TrimEnd('\', '/') -eq $outputRoot.TrimEnd('\', '/')) {
-            $staging.Delete($true)
-        }
+        [IO.File]::Delete($stagingPath)
     }
 }
 $summary

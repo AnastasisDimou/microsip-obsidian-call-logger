@@ -234,6 +234,7 @@ INSERT INTO call_log (callId, number, name, type, time, duration, info) VALUES
     ('before', '100', 'Before month', 1, $($first - 1), 0, 'Call Ended'),
     ('first', '101', 'First caller', 1, $first, 125, 'Call Ended'),
     ('outgoing', '102', '$greekName', 0, $($first + 60), 0, 'Busy'),
+    ('cross-midnight', '107', 'Late call', 0, $($last - 10), 15, 'Call Ended'),
     ('missed', '103', 'Missed call', 2, $($last - 1), 0, 'Declined'),
     ('elsewhere', '104', 'Elsewhere', 3, $($last - 1), 0, 'Answered Elsewhere'),
     ('after', '105', 'After month', 0, $last, 0, 'Call Ended');
@@ -244,24 +245,48 @@ INSERT INTO call_log (callId, number, name, type, time, duration, info)
     $exportScript = Join-Path $PSScriptRoot 'Import-MicroSIPMonth.ps1'
     $exportOptions = @{ Month = 11; Year = 2024; ConfigPath = (Join-Path $sandbox 'config.json') }
     $preview = & $exportScript @exportOptions -WhatIf
-    if ($preview.Calls -ne 104 -or $preview.Days -ne 2 -or (Test-Path -LiteralPath $preview.Folder)) {
+    if ($preview.Calls -ne 105 -or $preview.Days -ne 2 -or (Test-Path -LiteralPath $preview.File)) {
         throw 'Month preview did not count the complete local month without writing.'
     }
     $export = & $exportScript @exportOptions
-    $firstDay = [IO.File]::ReadAllText((Join-Path $export.Folder '01-11-2024.md'))
-    $lastDay = [IO.File]::ReadAllText((Join-Path $export.Folder '30-11-2024.md'))
-    if (-not $export.Exported -or $firstDay -notmatch '(?m)^# Call 102\s*$' -or
-        -not $firstDay.Contains("**00:00 $arrow estimated 00:02 - 2 min 5 sec**") -or
-        -not $firstDay.Contains("**Outgoing to:** ``$greekName``") -or
-        -not $lastDay.Contains('**Unanswered caller:**') -or -not $lastDay.Contains('**Answered elsewhere:**') -or
-        -not $lastDay.Contains("**23:59 $arrow unknown - 0 sec**")) {
-        throw 'The monthly export lost call history or changed the note layout.'
+    $files = @(Get-ChildItem -LiteralPath (Split-Path -Parent $export.File))
+    $report = [IO.File]::ReadAllText($export.File)
+    if (-not $export.Exported -or $files.Count -ne 1 -or $files[0].Name -ne '2024-11.md' -or
+        [regex]::Matches($report, '(?m)^# Call \d+\r?$').Count -ne 105 -or
+        $report -notmatch '(?m)^# Call 105\r?$' -or
+        -not $report.Contains("**01-11-2024 00:00 $arrow estimated 00:02 - 2 min 5 sec**") -or
+        -not $report.Contains("**Outgoing to:** ``$greekName``") -or
+        -not $report.Contains('**Unanswered caller:**') -or -not $report.Contains('**Answered elsewhere:**') -or
+        -not $report.Contains("**30-11-2024 23:59 $arrow estimated 01-12-2024 00:00 - 15 sec**") -or
+        -not $report.Contains("**30-11-2024 23:59 $arrow unknown - 0 sec**")) {
+        throw 'The monthly export did not preserve all calls in one dated Markdown file.'
     }
     try {
         & $exportScript @exportOptions | Out-Null
-        throw 'The exporter should reject an existing month folder.'
+        throw 'The exporter should reject an existing month file.'
     } catch {
         if ($_.Exception.Message -notlike 'The month is already present at*') { throw }
+    }
+
+    $standalone = Join-Path $sandbox 'Standalone Export'
+    $profilePath = $env:USERPROFILE
+    $appDataPath = $env:APPDATA
+    try {
+        $env:USERPROFILE = $sandbox
+        $env:APPDATA = Join-Path $sandbox 'AppData'
+        $defaultHistoryFolder = Join-Path $env:APPDATA 'MicroSIP'
+        [IO.Directory]::CreateDirectory($defaultHistoryFolder) | Out-Null
+        [IO.Directory]::CreateDirectory($standalone) | Out-Null
+        Copy-Item -LiteralPath $callLogPath -Destination $defaultHistoryFolder
+        Copy-Item -LiteralPath $exportScript, (Join-Path $PSScriptRoot 'CallerLookup.ps1'),
+            (Join-Path $PSScriptRoot 'Run-MicroSIPMonthExport.cmd') -Destination $standalone
+        '' | & (Join-Path $standalone 'Run-MicroSIPMonthExport.cmd') -Month 11 -Year 2024 | Out-Null
+        if ($LASTEXITCODE -ne 0 -or [IO.File]::ReadAllText((Join-Path $standalone '2024-11.md')) -ne $report) {
+            throw 'The standalone launcher did not export the month without a logger configuration.'
+        }
+    } finally {
+        $env:USERPROFILE = $profilePath
+        $env:APPDATA = $appDataPath
     }
     Write-Output 'All logger tests passed.'
 } finally {

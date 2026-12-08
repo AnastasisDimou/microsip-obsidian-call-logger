@@ -133,38 +133,39 @@ matching entry.
 
 ## Export one month of call history
 
-1. Open Windows PowerShell in the repository folder containing
-   `Import-MicroSIPMonth.ps1` and `CallerLookup.ps1`.
-2. If you already set up the logger, the exporter can use its `config.json` in
-   `%USERPROFILE%\Scripts\MicroSIP`. For an export-only setup, copy
-   `config.example.json` to `config.json` beside the script and set
-   `callsFolder` to your vault's call notes folder. For a portable MicroSIP
-   installation, also set `callLogFile` to the path of its `call_log.db`.
-3. Run this command.
-
-   ```powershell
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Import-MicroSIPMonth.ps1
-   ```
-
-4. Enter a month number and press Enter. For example, `11` selects November
+1. Download and extract [MicroSIP Monthly Export for Windows](https://github.com/AnastasisDimou/microsip-obsidian-call-logger/releases/download/month-export-v1.0.0/MicroSIP-Monthly-Export.zip).
+2. Double-click `Run-MicroSIPMonthExport.cmd` in the extracted folder.
+3. Enter a month number and press Enter. For example, `11` selects November
    of the current year.
-5. Open the `Folder` shown in the summary to find the exported `dd-MM-yyyy.md`
-   notes. The default destination is `callsFolder\Imported\yyyy-MM`.
+4. Open the `File` shown in the summary. It contains every retained call for
+   the month in chronological order, with a date on each numbered entry.
 
-To preview a specific month and year, run the following command and check the
-call and day counts. Remove `-WhatIf` when ready to write the notes.
+The exporter reads `%APPDATA%\MicroSIP\call_log.db` by default. It writes one
+`yyyy-MM.md` file beside the launcher. If the logger already has a configured
+`callsFolder`, the exporter writes to its `Imported` folder instead. Existing
+exports are preserved.
+
+To run from PowerShell, open the extracted folder or the repository and run
+the following command.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Import-MicroSIPMonth.ps1
+```
+
+Use `-Month` and `-Year` to select a month directly. Add `-WhatIf` to preview
+the call count and destination without writing the file.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Import-MicroSIPMonth.ps1 -Month 11 -Year 2026 -WhatIf
 ```
 
-Use `-ConfigPath` to select a different configuration or `-OutputFolder` to
-choose another export location. Each export creates a new month folder and
-reports an error if that folder already exists.
+For portable MicroSIP, put a `config.json` with the full `callLogFile` path
+beside the script or pass its path via `-ConfigPath`. Use `-OutputFolder` to
+choose another export location.
 
 The export includes every call still in MicroSIP's history for that local
 calendar month, including incoming, outgoing, missed, and declined calls.
-Each note uses the same numbered call sections as the live logger.
+The file uses the same numbered call sections as the live logger.
 
 The history stores one timestamp and connected duration. The exporter labels
 the end time as `estimated` when it can add a positive duration to the stored
