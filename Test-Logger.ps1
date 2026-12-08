@@ -4,12 +4,46 @@ param([string] $ScriptPath)
 $ErrorActionPreference = 'Stop'
 if (-not $ScriptPath) { $ScriptPath = Join-Path $PSScriptRoot 'LogAnsweredCall.ps1' }
 $sandbox = Join-Path ([System.IO.Path]::GetTempPath()) ('microsip-call-logger-' + [guid]::NewGuid())
+$statePath = Join-Path $sandbox 'state'
+
+function Wait-CallState {
+    param([string] $Number)
+    $deadline = (Get-Date).AddSeconds(5)
+    do {
+        foreach ($file in Get-ChildItem -LiteralPath $statePath -Filter '*.json' -File) {
+            $state = Get-Content -Raw -LiteralPath $file.FullName | ConvertFrom-Json -ErrorAction SilentlyContinue
+            if ($state.number -eq $Number) { return $file }
+        }
+        Start-Sleep -Milliseconds 50
+    } while ((Get-Date) -lt $deadline)
+    throw "The launcher did not create state for $Number."
+}
+
 New-Item -ItemType Directory -Path $sandbox | Out-Null
 try {
     Copy-Item -LiteralPath $ScriptPath -Destination $sandbox
     Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $ScriptPath) 'LaunchAnsweredCall.vbs') -Destination $sandbox
     Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $ScriptPath) 'CompleteAnsweredCall.ps1') -Destination $sandbox
     Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $ScriptPath) 'CallerLookup.ps1') -Destination $sandbox
+    $launcher = Join-Path $sandbox 'LaunchAnsweredCall.vbs'
+    $wscript = "$env:SystemRoot\System32\wscript.exe"
+    $ini = Join-Path $sandbox 'MicroSIP.ini'
+    $originalIni = @('[Settings]', 'cmdCallAnswer="old hook"', '[Account1]', 'label=Test')
+    [System.IO.File]::WriteAllLines($ini, $originalIni)
+    & (Join-Path $PSScriptRoot 'Install-MicroSIPHook.ps1') -MicroSipIni $ini `
+        -ScriptPath (Join-Path $sandbox 'LogAnsweredCall.ps1') -LauncherPath $launcher | Out-Null
+    $expectedIni = @(
+        '[Settings]'
+        "cmdCallAnswer=`"$wscript //B //NoLogo `"$launcher`" answer`""
+        "cmdOutgoingCall=`"$wscript //B //NoLogo `"$launcher`" outgoing`""
+        "cmdCallEnd=`"$wscript //B //NoLogo `"$launcher`" end`""
+        "cmdCallBusy=`"$wscript //B //NoLogo `"$launcher`" end`""
+        '[Account1]'
+        'label=Test'
+    )
+    if ((Get-Content -Raw -LiteralPath $ini).TrimEnd() -ne ($expectedIni -join [Environment]::NewLine)) {
+        throw 'Installer did not configure the call hooks under [Settings].'
+    }
     @"
 {
   "callsFolder": "$($sandbox.Replace('\','\\'))\\Calls",
@@ -75,28 +109,18 @@ INSERT INTO call_log (callId, number, name, type, time, duration, info) VALUES (
     & (Join-Path $sandbox 'LogAnsweredCall.ps1') 'sip:6941234567@example.invalid'
     # Keep the wrapper test as the sole active call so it exercises the
     # caller-number-omitted cmdCallEnd fallback without ambiguity.
-    Get-ChildItem -LiteralPath (Join-Path $sandbox 'state') -Filter '*.json' -File |
-        Remove-Item -Force
-    & "$env:SystemRoot\System32\wscript.exe" //B //NoLogo (Join-Path $sandbox 'LaunchAnsweredCall.vbs') answer '+302109998888'
+    Get-ChildItem -LiteralPath $statePath -Filter '*.json' -File | Remove-Item -Force
+    & $wscript //B //NoLogo $launcher answer '+302109998888'
+    $wrapperStateFile = Wait-CallState '+302109998888'
 
-    $note = Get-ChildItem -LiteralPath (Join-Path $sandbox 'Calls') -Filter '*.md' -File
-    $deadline = (Get-Date).AddSeconds(5)
-    do {
-        $text = [System.IO.File]::ReadAllText($note.FullName, [System.Text.Encoding]::UTF8)
-        if ($text.Contains('+302109998888')) { break }
-        Start-Sleep -Milliseconds 50
-    } while ((Get-Date) -lt $deadline)
-    $deadline = (Get-Date).AddSeconds(5)
-    do {
-        $wrapperStateFile = Get-ChildItem -LiteralPath (Join-Path $sandbox 'state') -Filter '*.json' -File |
-            Where-Object {
-                $candidateState = [System.IO.File]::ReadAllText($_.FullName, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-                $candidateState.number -eq '+302109998888'
-            } | Select-Object -First 1
-        if ($wrapperStateFile) { break }
-        Start-Sleep -Milliseconds 50
-    } while ((Get-Date) -lt $deadline)
-    if (-not $wrapperStateFile) { throw 'Wrapper answer state was not created.' }
+    $month = (Get-Date).ToString('yyyy-MM', [Globalization.CultureInfo]::InvariantCulture)
+    $date = (Get-Date).ToString('dd-MM-yyyy', [Globalization.CultureInfo]::InvariantCulture)
+    $monthPath = Join-Path (Join-Path $sandbox 'Calls') $month
+    $notePath = Join-Path $monthPath ($date + '.md')
+    if (-not [System.IO.File]::Exists($notePath)) {
+        throw "Daily note was not created in the monthly folder: $notePath"
+    }
+    $note = Get-Item -LiteralPath $notePath
     $wrapperState = [System.IO.File]::ReadAllText($wrapperStateFile.FullName, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
     $wrapperState.startedAt = [datetimeoffset]::Now.AddSeconds(-3666).ToString('o')
     [System.IO.File]::WriteAllText(
@@ -108,11 +132,11 @@ INSERT INTO call_log (callId, number, name, type, time, duration, info) VALUES (
     [TestSqliteWriter]::Execute($callLogPath, "INSERT INTO call_log (callId, number, name, type, time, duration, info) VALUES ('test-2', '+302109998888', 'Wrapper Person', 1, $wrapperEpoch, 0, 'Call Ended');")
     # MicroSIP 3.22.12 may omit the caller number from cmdCallEnd. With one
     # active answered call, the completion script must still finish it.
-    & "$env:SystemRoot\System32\wscript.exe" //B //NoLogo (Join-Path $sandbox 'LaunchAnsweredCall.vbs') end
+    & $wscript //B //NoLogo $launcher end
     $deadline = (Get-Date).AddSeconds(5)
     do {
         $text = [System.IO.File]::ReadAllText($note.FullName, [System.Text.Encoding]::UTF8)
-        if ($text -match '\*\*Duration:\*\* 1 hr 1 min \d+ sec') { break }
+        if ($text -match ' - 1 hr 1 min \d+ sec\*\*') { break }
         Start-Sleep -Milliseconds 50
     } while ((Get-Date) -lt $deadline)
     $arrow = [char]0x2192
@@ -161,6 +185,83 @@ INSERT INTO call_log (callId, number, name, type, time, duration, info) VALUES (
         if (-not $text.Contains($callerLine + [Environment]::NewLine + [Environment]::NewLine)) {
             throw 'A call entry was not followed by a blank line.'
         }
+    }
+
+    & $wscript //B //NoLogo $launcher outgoing '+302108880123'
+    $outgoingStateFile = Wait-CallState '+302108880123'
+
+    $complete = Join-Path $sandbox 'CompleteAnsweredCall.ps1'
+    $before = [System.IO.File]::ReadAllText($note.FullName)
+    & $complete '2108885555'
+    if ([System.IO.File]::ReadAllText($note.FullName) -ne $before) {
+        throw 'An unmatched end event modified the daily note.'
+    }
+    & $complete '2105550123'
+    $text = [System.IO.File]::ReadAllText($note.FullName)
+    if ($text -notmatch '(?s)# Call 5\r?\n\r?\n\*\*\d{2}:\d{2} . \d{2}:\d{2} - .*?# Call 6\r?\n\r?\n\*\*\d{2}:\d{2} . in progress - in progress\*\*') {
+        throw 'Ending the incoming call did not leave the outgoing call pending.'
+    }
+
+    $outgoingState = Get-Content -Raw -LiteralPath $outgoingStateFile.FullName | ConvertFrom-Json
+    $outgoingEpoch = ([datetimeoffset]::Parse([string]$outgoingState.startedAt)).ToUnixTimeSeconds()
+    [TestSqliteWriter]::Execute($callLogPath, "INSERT INTO call_log (callId, number, name, type, time, duration, info) VALUES ('test-3', '+302108880123', 'Outgoing Person', 0, $outgoingEpoch, 0, 'Busy');")
+    & $complete '2108880123'
+    $text = [System.IO.File]::ReadAllText($note.FullName)
+    if ($text -notmatch '(?s)# Call 6\r?\n\r?\n\*\*\d{2}:\d{2} . \d{2}:\d{2} - \d+ sec\*\*' -or
+        -not $text.Contains(" **Outgoing to:** ``Outgoing Person`` $middleDot **Phone:** ``+302108880123``") -or
+        (Test-Path -LiteralPath $outgoingStateFile.FullName)) {
+        throw 'The outgoing attempt did not finish with its recipient name and duration.'
+    }
+
+    # Simulate the completion hook reaching the logger before the outgoing hook.
+    & $wscript //B //NoLogo $launcher end '4107'
+    & $wscript //B //NoLogo $launcher outgoing '4107'
+    $deadline = (Get-Date).AddSeconds(5)
+    do {
+        $text = [System.IO.File]::ReadAllText($note.FullName)
+        if ($text -match '(?s)# Call 7\r?\n\r?\n\*\*\d{2}:\d{2} . \d{2}:\d{2} - \d+ sec\*\*') { break }
+        Start-Sleep -Milliseconds 50
+    } while ((Get-Date) -lt $deadline)
+    if ($text -notmatch '(?s)# Call 7\r?\n\r?\n\*\*\d{2}:\d{2} . \d{2}:\d{2} - \d+ sec\*\*') {
+        throw 'A fast end event left an outgoing attempt pending.'
+    }
+
+    $monthStart = [datetimeoffset]([datetime]::new(2024, 11, 1, 0, 0, 0, [DateTimeKind]::Local))
+    $first = $monthStart.ToUnixTimeSeconds()
+    $last = $monthStart.AddMonths(1).ToUnixTimeSeconds()
+    [TestSqliteWriter]::Execute($callLogPath, @"
+INSERT INTO call_log (callId, number, name, type, time, duration, info) VALUES
+    ('before', '100', 'Before month', 1, $($first - 1), 0, 'Call Ended'),
+    ('first', '101', 'First caller', 1, $first, 125, 'Call Ended'),
+    ('outgoing', '102', '$greekName', 0, $($first + 60), 0, 'Busy'),
+    ('missed', '103', 'Missed call', 2, $($last - 1), 0, 'Declined'),
+    ('elsewhere', '104', 'Elsewhere', 3, $($last - 1), 0, 'Answered Elsewhere'),
+    ('after', '105', 'After month', 0, $last, 0, 'Call Ended');
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+INSERT INTO call_log (callId, number, name, type, time, duration, info)
+    SELECT 'repeat' || i, '106', 'Repeated caller', 1, $first + 120 + i, 0, 'Call Ended' FROM n;
+"@)
+    $exportScript = Join-Path $PSScriptRoot 'Import-MicroSIPMonth.ps1'
+    $exportOptions = @{ Month = 11; Year = 2024; ConfigPath = (Join-Path $sandbox 'config.json') }
+    $preview = & $exportScript @exportOptions -WhatIf
+    if ($preview.Calls -ne 104 -or $preview.Days -ne 2 -or (Test-Path -LiteralPath $preview.Folder)) {
+        throw 'Month preview did not count the complete local month without writing.'
+    }
+    $export = & $exportScript @exportOptions
+    $firstDay = [IO.File]::ReadAllText((Join-Path $export.Folder '01-11-2024.md'))
+    $lastDay = [IO.File]::ReadAllText((Join-Path $export.Folder '30-11-2024.md'))
+    if (-not $export.Exported -or $firstDay -notmatch '(?m)^# Call 102\s*$' -or
+        -not $firstDay.Contains("**00:00 $arrow estimated 00:02 - 2 min 5 sec**") -or
+        -not $firstDay.Contains("**Outgoing to:** ``$greekName``") -or
+        -not $lastDay.Contains('**Unanswered caller:**') -or -not $lastDay.Contains('**Answered elsewhere:**') -or
+        -not $lastDay.Contains("**23:59 $arrow unknown - 0 sec**")) {
+        throw 'The monthly export lost call history or changed the note layout.'
+    }
+    try {
+        & $exportScript @exportOptions | Out-Null
+        throw 'The exporter should reject an existing month folder.'
+    } catch {
+        if ($_.Exception.Message -notlike 'The month is already present at*') { throw }
     }
     Write-Output 'All logger tests passed.'
 } finally {

@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
-    [string[]] $CallerId
+    [string[]] $CallerId,
+    [switch] $Outgoing
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,13 +22,6 @@ function Write-DiagnosticError {
     } catch {
         # Logging must never obscure the original failure.
     }
-}
-
-function Clean-MarkdownText {
-    param([string] $Value, [string] $Fallback)
-    $clean = ($Value -replace '[\r\n]+', ' ' -replace '[`|]', '').Trim()
-    if ([string]::IsNullOrWhiteSpace($clean)) { return $Fallback }
-    return $clean
 }
 
 function Get-NumberKeys {
@@ -115,7 +109,9 @@ function Find-ContactName {
     return ''
 }
 
+$noteLock = $null
 try {
+    $now = Get-Date
     if (-not (Test-Path -LiteralPath $configPath)) {
         throw "Missing configuration file: $configPath"
     }
@@ -137,19 +133,22 @@ try {
         $callerName = Find-ContactName $caller.Number ([Environment]::ExpandEnvironmentVariables([string]$config.contactsFile))
     }
     if (-not $callerName) {
-        $callerName = Find-RecentCallLogName $caller.Number (Get-MicroSipCallLogPath $config) ([datetimeoffset]::Now)
+        $callerName = Find-RecentCallLogName $caller.Number (Get-MicroSipCallLogPath $config) $now
     }
-    if (-not $callerName) { $callerName = 'Unknown caller' }
+    $partyLabel = if ($Outgoing) { 'Outgoing to' } else { 'Caller' }
+    if (-not $callerName) {
+        $callerName = if ($Outgoing) { 'Unknown recipient' } else { 'Unknown caller' }
+    }
 
-    $now = Get-Date
     $date = $now.ToString('dd-MM-yyyy', [Globalization.CultureInfo]::InvariantCulture)
+    $month = $now.ToString('yyyy-MM', [Globalization.CultureInfo]::InvariantCulture)
     $time = $now.ToString('HH:mm', [Globalization.CultureInfo]::InvariantCulture)
-    $notePath = Join-Path $callsPath ($date + '.md')
-    $arrow = [char]0x2192
-    $middleDot = [char]0x00B7
+    $monthPath = Join-Path $callsPath $month
+    $notePath = Join-Path $monthPath ($date + '.md')
     $callId = [guid]::NewGuid().ToString('N')
 
-    [System.IO.Directory]::CreateDirectory($callsPath) | Out-Null
+    $noteLock = Lock-CallNotes
+    [System.IO.Directory]::CreateDirectory($monthPath) | Out-Null
     [System.IO.Directory]::CreateDirectory($stateDirectory) | Out-Null
     if (-not [System.IO.File]::Exists($notePath)) {
         [System.IO.File]::WriteAllText($notePath, '', $utf8NoBom)
@@ -166,8 +165,8 @@ try {
         $callNumber = 1 + [regex]::Matches($existingText, '(?m)^\s{1,2}\*\*Caller:\*\*').Count
     }
     $callHeading = "# Call $callNumber"
-    $pendingLine = "**$time $arrow in progress - in progress**"
-    $callerLine = " **Caller:** ``$callerName`` $middleDot **Phone:** ``$($caller.Number)``"
+    $pendingLine = Format-CallTimingLine $time 'in progress' 'in progress'
+    $callerLine = Format-CallPartyLine $partyLabel $callerName $caller.Number
     $entryPrefix = ''
     if ($existingText.Length -gt 0) {
         if ($existingText -match '(?:\r\n|\n|\r)$') {
@@ -193,6 +192,7 @@ try {
         startTime  = $time
         notePath   = $notePath
         callerName = $callerName
+        partyLabel = $partyLabel
         number     = $caller.Number
         numberKeys = @(Get-NumberKeys $caller.Number)
         formatVersion = 2
@@ -205,4 +205,9 @@ try {
 } catch {
     Write-DiagnosticError $_.Exception.Message
     exit 1
+} finally {
+    if ($noteLock) {
+        $noteLock.ReleaseMutex()
+        $noteLock.Dispose()
+    }
 }

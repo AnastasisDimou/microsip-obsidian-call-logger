@@ -2,6 +2,7 @@ if (-not ('MicroSipSqliteReader' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -10,6 +11,9 @@ public sealed class MicroSipCallLogEntry
     public string Number { get; set; }
     public string Name { get; set; }
     public long Time { get; set; }
+    public int Type { get; set; }
+    public long Duration { get; set; }
+    public string Info { get; set; }
 }
 
 public static class MicroSipSqliteReader
@@ -66,6 +70,19 @@ public static class MicroSipSqliteReader
 
     public static MicroSipCallLogEntry[] ReadRecent(string path)
     {
+        return Read(path, "SELECT number, name, time, 0, 0, '' FROM call_log ORDER BY time DESC LIMIT 100");
+    }
+
+    public static MicroSipCallLogEntry[] ReadMonth(string path, long start, long end)
+    {
+        string sql = string.Format(CultureInfo.InvariantCulture,
+            "SELECT number, name, time, type, duration, info FROM call_log " +
+            "WHERE time >= {0} AND time < {1} ORDER BY time, id", start, end);
+        return Read(path, sql);
+    }
+
+    private static MicroSipCallLogEntry[] Read(string path, string sql)
+    {
         IntPtr db = IntPtr.Zero;
         IntPtr statement = IntPtr.Zero;
         IntPtr pathPointer = IntPtr.Zero;
@@ -74,20 +91,23 @@ public static class MicroSipSqliteReader
         try {
             pathPointer = Utf8(path);
             if (sqlite3_open_v2(pathPointer, out db, SqliteOpenReadOnly, IntPtr.Zero) != SqliteOk)
-                return entries.ToArray();
+                throw new InvalidOperationException("Could not open the MicroSIP call history.");
             sqlite3_busy_timeout(db, 1000);
-            sqlPointer = Utf8("SELECT number, name, time FROM call_log ORDER BY time DESC LIMIT 100");
+            sqlPointer = Utf8(sql);
             if (sqlite3_prepare_v2(db, sqlPointer, -1, out statement, IntPtr.Zero) != SqliteOk)
-                return entries.ToArray();
+                throw new InvalidOperationException("Could not query the MicroSIP call history. Check the database format.");
             int result;
             while ((result = sqlite3_step(statement)) == SqliteRow) {
                 entries.Add(new MicroSipCallLogEntry {
                     Number = ColumnText(statement, 0),
                     Name = ColumnText(statement, 1),
-                    Time = sqlite3_column_int64(statement, 2)
+                    Time = sqlite3_column_int64(statement, 2),
+                    Type = (int)sqlite3_column_int64(statement, 3),
+                    Duration = sqlite3_column_int64(statement, 4),
+                    Info = ColumnText(statement, 5)
                 });
             }
-            if (result != SqliteDone) return new MicroSipCallLogEntry[0];
+            if (result != SqliteDone) throw new InvalidOperationException("Could not finish reading the MicroSIP call history.");
             return entries.ToArray();
         }
         finally {
@@ -99,6 +119,36 @@ public static class MicroSipSqliteReader
     }
 }
 '@
+}
+
+function Clean-MarkdownText {
+    param([string] $Value, [string] $Fallback)
+    $clean = ($Value -replace '[\r\n]+', ' ' -replace '[`|]', '').Trim()
+    if ([string]::IsNullOrWhiteSpace($clean)) { return $Fallback }
+    return $clean
+}
+
+function Format-CallDuration {
+    param([long] $Seconds)
+    $hours = [long][Math]::Floor($Seconds / 3600)
+    $minutes = [int][Math]::Floor(($Seconds % 3600) / 60)
+    $remainingSeconds = $Seconds % 60
+    $parts = @(
+        if ($hours -gt 0) { "$hours hr" }
+        if ($minutes -gt 0) { "$minutes min" }
+        if ($remainingSeconds -gt 0 -or $Seconds -eq 0) { "$remainingSeconds sec" }
+    )
+    return $parts -join ' '
+}
+
+function Format-CallTimingLine {
+    param([string] $StartTime, [string] $EndTime, [string] $Duration)
+    return "**$StartTime $([char]0x2192) $EndTime - $Duration**"
+}
+
+function Format-CallPartyLine {
+    param([string] $Label, [string] $Name, [string] $Number, [string] $Indent = ' ')
+    return "$Indent**${Label}:** ``$Name`` $([char]0x00B7) **Phone:** ``$Number``"
 }
 
 function Get-MicroSipCallLogPath {
@@ -139,4 +189,15 @@ function Find-RecentCallLogName {
         return ''
     }
     return ''
+}
+
+function Lock-CallNotes {
+    $mutex = [System.Threading.Mutex]::new($false, 'Local\MicroSIPObsidianCallLogger')
+    try {
+        if ($mutex.WaitOne(5000)) { return $mutex }
+    } catch [System.Threading.AbandonedMutexException] {
+        return $mutex
+    }
+    $mutex.Dispose()
+    throw 'Timed out waiting to update the call notes.'
 }

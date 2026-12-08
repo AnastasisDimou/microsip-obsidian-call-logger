@@ -20,10 +20,15 @@ if (-not (Test-Path -LiteralPath $lookupScript)) { throw "Caller lookup script n
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $backup = "$MicroSipIni.backup-$stamp"
 $wscript = "$env:SystemRoot\System32\wscript.exe"
-$answerCommand = "$wscript //B //NoLogo `"$LauncherPath`" answer"
-$endCommand = "$wscript //B //NoLogo `"$LauncherPath`" end"
+$command = "$wscript //B //NoLogo `"$LauncherPath`""
+$hooks = [ordered]@{
+    cmdCallAnswer   = "$command answer"
+    cmdOutgoingCall = "$command outgoing"
+    cmdCallEnd      = "$command end"
+    cmdCallBusy     = "$command end"
+}
 
-if ($PSCmdlet.ShouldProcess($MicroSipIni, "Back up to $backup and configure cmdCallAnswer")) {
+if ($PSCmdlet.ShouldProcess($MicroSipIni, "Back up to $backup and configure incoming and outgoing call hooks")) {
     Copy-Item -LiteralPath $MicroSipIni -Destination $backup
     $bytes = [System.IO.File]::ReadAllBytes($MicroSipIni)
     if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
@@ -35,23 +40,28 @@ if ($PSCmdlet.ShouldProcess($MicroSipIni, "Back up to $backup and configure cmdC
     } else {
         $iniEncoding = [System.Text.Encoding]::Default
     }
-    $lines = [System.IO.File]::ReadAllLines($MicroSipIni)
-    $answerFound = $false
-    $endFound = $false
-    for ($i = 0; $i -lt $lines.Length; $i++) {
-        if ($lines[$i] -match '^cmdCallAnswer=') {
-            # The outer quotes are consumed by the Windows INI parser. Inner
-            # quotes around LauncherPath survive and safely support spaces.
-            $lines[$i] = 'cmdCallAnswer="' + $answerCommand + '"'
-            $answerFound = $true
-        } elseif ($lines[$i] -match '^cmdCallEnd=') {
-            $lines[$i] = 'cmdCallEnd="' + $endCommand + '"'
-            $endFound = $true
+    $lines = [System.Collections.Generic.List[string]]::new([System.IO.File]::ReadAllLines($MicroSipIni))
+    $settingsStart = $lines.FindIndex({ param($line) $line -match '^\s*\[Settings\]\s*$' })
+    if ($settingsStart -lt 0) {
+        $settingsStart = $lines.Count
+        $lines.Add('[Settings]')
+    }
+    $seen = @{}
+    for ($i = $settingsStart + 1; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match '^\s*\[') { break }
+        if ($lines[$i] -match '^\s*(?<key>\w+)\s*=' -and $hooks.Contains($Matches.key)) {
+            $key = $Matches.key
+            $lines[$i] = $key + '="' + $hooks[$key] + '"'
+            $seen[$key] = $true
         }
     }
-    if (-not $answerFound) { $lines += 'cmdCallAnswer="' + $answerCommand + '"' }
-    if (-not $endFound) { $lines += 'cmdCallEnd="' + $endCommand + '"' }
-    [System.IO.File]::WriteAllLines($MicroSipIni, $lines, $iniEncoding)
+    foreach ($key in $hooks.Keys) {
+        if (-not $seen.ContainsKey($key)) {
+            $lines.Insert($i, $key + '="' + $hooks[$key] + '"')
+            $i++
+        }
+    }
+    [System.IO.File]::WriteAllLines($MicroSipIni, $lines.ToArray(), $iniEncoding)
     Write-Output "Configured: $MicroSipIni"
     Write-Output "Backup: $backup"
 }

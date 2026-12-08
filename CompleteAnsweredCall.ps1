@@ -38,34 +38,16 @@ function Get-NumberKeys {
     return @($keys | Select-Object -Unique)
 }
 
-function Clean-MarkdownText {
-    param([string] $Value, [string] $Fallback)
-    $clean = ($Value -replace '[\r\n]+', ' ' -replace '[`|]', '').Trim()
-    if ([string]::IsNullOrWhiteSpace($clean)) { return $Fallback }
-    return $clean
-}
-
 . (Join-Path $scriptRoot 'CallerLookup.ps1')
 
-try {
-    # cmdCallEnd also fires for outgoing and unanswered calls. Without answer
-    # state there is intentionally nothing to update.
-    if (-not (Test-Path -LiteralPath $stateDirectory)) { exit 0 }
-
-    $rawCallerId = ($CallerId -join ' ').Trim()
-    if (-not $rawCallerId) {
-        $rawCallerId = [Environment]::GetEnvironmentVariable('MICROSIP_CALLER_ID', 'Process')
-    }
-    $endKeys = @(Get-NumberKeys $rawCallerId)
-
-    $candidates = foreach ($file in Get-ChildItem -LiteralPath $stateDirectory -Filter '*.json' -File) {
+function Find-CallEndCandidates {
+    param([string[]] $EndKeys)
+    if (-not (Test-Path -LiteralPath $stateDirectory)) { return }
+    foreach ($file in Get-ChildItem -LiteralPath $stateDirectory -Filter '*.json' -File) {
         try {
             $state = [System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-            # Some MicroSIP versions omit the caller number from cmdCallEnd.
-            # In that case all active states are candidates; ambiguity is
-            # rejected below. The initial design supports one call at a time.
-            $matches = $endKeys.Count -eq 0 -or
-                @($state.numberKeys | Where-Object { $endKeys -contains [string]$_ }).Count -gt 0
+            $matches = $EndKeys.Count -eq 0 -or
+                @($state.numberKeys | Where-Object { $EndKeys -contains [string]$_ }).Count -gt 0
             if ($matches) {
                 [pscustomobject]@{
                     File  = $file.FullName
@@ -77,52 +59,61 @@ try {
             Write-DiagnosticError "Could not read call state '$($file.Name)': $($_.Exception.Message)"
         }
     }
-    $candidates = @($candidates)
+}
+
+$noteLock = $null
+try {
+    $endedAt = [datetimeoffset]::Now
+    $rawCallerId = ($CallerId -join ' ').Trim()
+    if (-not $rawCallerId) {
+        $rawCallerId = [Environment]::GetEnvironmentVariable('MICROSIP_CALLER_ID', 'Process')
+    }
+    $endKeys = @(Get-NumberKeys $rawCallerId)
+
+    $deadline = $endedAt.AddSeconds(2)
+    while ($true) {
+        $noteLock = Lock-CallNotes
+        $candidates = @(Find-CallEndCandidates $endKeys)
+        if ($candidates.Count -gt 0) { break }
+        if ($endKeys.Count -eq 0 -or [datetimeoffset]::Now -ge $deadline) { return }
+
+        # A quick hang-up or busy response can launch this script before the
+        # outgoing hook has persisted the entry. Let the start hook acquire the lock.
+        $noteLock.ReleaseMutex()
+        $noteLock.Dispose()
+        $noteLock = $null
+        Start-Sleep -Milliseconds 100
+    }
     if ($candidates.Count -gt 1 -and $endKeys.Count -eq 0) {
         throw 'MicroSIP omitted the caller number and more than one active call state exists; refusing an ambiguous update.'
     }
     $match = $candidates | Sort-Object Start -Descending | Select-Object -First 1
-    if (-not $match) { exit 0 }
 
-    $endedAt = [datetimeoffset]::Now
     $seconds = [int][Math]::Max(0, [Math]::Floor(($endedAt - $match.Start).TotalSeconds))
-    $hours = [int][Math]::Floor($seconds / 3600)
-    $minutes = [int][Math]::Floor(($seconds % 3600) / 60)
-    $remainingSeconds = $seconds % 60
-    $durationParts = [System.Collections.Generic.List[string]]::new()
-    if ($hours -gt 0) { $durationParts.Add("$hours hr") }
-    if ($minutes -gt 0) { $durationParts.Add("$minutes min") }
-    if ($remainingSeconds -gt 0 -or $durationParts.Count -eq 0) {
-        $durationParts.Add("$remainingSeconds sec")
-    }
-    $duration = $durationParts -join ' '
+    $duration = Format-CallDuration $seconds
     $endTime = $endedAt.ToString('HH:mm', [Globalization.CultureInfo]::InvariantCulture)
-    $arrow = [char]0x2192
     $middleDot = [char]0x00B7
     $marker = "<!-- microsip-call:$($match.State.id) -->"
     $pendingLine = [string]$match.State.pendingLine
     $originalCallerLine = [string]$match.State.callerLine
     $callerLine = $originalCallerLine
-    if ([string]$match.State.callerName -eq 'Unknown caller') {
+    $callerName = [string]$match.State.callerName
+    $resolvedName = ''
+    if ($callerName -in @('Unknown caller', 'Unknown recipient')) {
         $config = $null
         if (Test-Path -LiteralPath $configPath) {
             $config = Get-Content -Raw -LiteralPath $configPath | ConvertFrom-Json
         }
         $resolvedName = Find-RecentCallLogName ([string]$match.State.number) (Get-MicroSipCallLogPath $config) $match.Start
-        if ($resolvedName) {
-            $match.State.callerName = $resolvedName
-            if ([int]$match.State.formatVersion -ge 2) {
-                $callerLine = " **Caller:** ``$resolvedName`` $middleDot **Phone:** ``$($match.State.number)``"
-            } else {
-                $callerLine = "  **Caller:** ``$resolvedName`` $middleDot **Phone:** ``$($match.State.number)``"
-            }
-        }
+        if ($resolvedName) { $callerName = $resolvedName }
     }
-    if (-not $callerLine) {
-        $callerLine = "  **Caller:** ``$($match.State.callerName)`` $middleDot **Phone:** ``$($match.State.number)``"
+    if ($resolvedName -or -not $callerLine) {
+        $partyLabel = if ($match.State.partyLabel) { $match.State.partyLabel } else { 'Caller' }
+        $indent = if ([int]$match.State.formatVersion -ge 2) { ' ' } else { '  ' }
+        $callerLine = Format-CallPartyLine $partyLabel $callerName $match.State.number $indent
     }
     if ([int]$match.State.formatVersion -ge 2) {
-        $completed = "**$($match.State.startTime) $arrow $endTime - $duration**"
+        $completed = Format-CallTimingLine $match.State.startTime $endTime $duration
     } else {
         $completed = "- **Answered:** $($match.State.startTime) $middleDot **Ended:** $endTime $middleDot **Duration:** $duration  "
     }
@@ -134,8 +125,11 @@ try {
     foreach ($line in $lines) { $lineList.Add($line) }
     $found = $false
     for ($i = $lineList.Count - 1; $i -ge 0; $i--) {
+        # The heading distinguishes pending calls that began in the same minute.
         # Marker matching supports calls that began on an older script version.
-        if (($pendingLine -and $lineList[$i] -eq $pendingLine) -or $lineList[$i].Contains($marker)) {
+        $matchesHeading = -not $match.State.callHeading -or
+            ($i -ge 2 -and $lineList[$i - 2] -eq $match.State.callHeading)
+        if (($matchesHeading -and $pendingLine -and $lineList[$i] -eq $pendingLine) -or $lineList[$i].Contains($marker)) {
             $lineList[$i] = $completed
             $callerIndex = -1
             $lastNearbyLine = [Math]::Min($lineList.Count - 1, $i + 4)
@@ -162,4 +156,9 @@ try {
 } catch {
     Write-DiagnosticError $_.Exception.Message
     exit 1
+} finally {
+    if ($noteLock) {
+        $noteLock.ReleaseMutex()
+        $noteLock.Dispose()
+    }
 }
